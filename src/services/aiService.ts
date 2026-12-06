@@ -1,0 +1,198 @@
+import { supabase, isSupabaseConfigured } from '../lib/supabase'
+import type { ServiceResponse } from './types'
+
+export interface GeminiConnectionTestResult {
+  success: boolean
+  model: string
+  response: string
+  authenticatedUserId?: string
+}
+
+export interface GeminiDiagnosticError {
+  success?: false
+  model?: string
+  providerStatus?: number
+  providerCode?: number | null
+  providerErrorStatus?: string | null
+  error?: string
+}
+
+export interface DocumentExtractionResult {
+  success: boolean
+  documentId: string
+  extractionMethod?: string
+  characterCount?: number
+  pages?: number
+  status?: string
+  reconciled?: boolean
+  partialSyncWarning?: string | null
+}
+
+class AiService {
+  async testGeminiConnection(): Promise<ServiceResponse<GeminiConnectionTestResult | null>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Supabase client is not configured in this environment.',
+      }
+    }
+
+    try {
+      const {
+        data: { session },
+        error: sessionError,
+      } = await supabase.auth.getSession()
+
+      if (sessionError || !session) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: 'An active authenticated session is required to test the Gemini connection.',
+        }
+      }
+
+      const { data, error } = await supabase.functions.invoke<
+        GeminiConnectionTestResult & { error?: string }
+      >('gemini-connection-test', {
+        body: {},
+      })
+
+      if (error) {
+        // Attempt to extract structured sanitized diagnostic JSON from FunctionsHttpError context
+        let detailedMessage = error.message || 'Edge Function invocation failed.'
+        const errWithContext = error as { context?: Response }
+        if (errWithContext.context && typeof errWithContext.context.json === 'function') {
+          try {
+            const body = (await errWithContext.context.json()) as GeminiDiagnosticError
+            if (body?.error) {
+              detailedMessage = body.error
+            }
+          } catch {
+            // Fall back to default error message if body is not JSON
+          }
+        }
+
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: detailedMessage,
+        }
+      }
+
+      if (!data?.success || !data.response) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: data?.error || 'Gemini connection test returned an unexpected response.',
+        }
+      }
+
+      return {
+        data: {
+          success: true,
+          model: data.model,
+          response: data.response,
+          authenticatedUserId: data.authenticatedUserId,
+        },
+        status: 'success',
+        isFromDatabase: false,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected error testing Gemini connection.',
+      }
+    }
+  }
+
+  async extractDocument(
+    documentId: string,
+    forceReprocess = false
+  ): Promise<ServiceResponse<DocumentExtractionResult | null>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Supabase client is not configured in this environment.',
+      }
+    }
+
+    try {
+      const {
+        data: { session },
+        error: sessionError,
+      } = await supabase.auth.getSession()
+
+      if (sessionError || !session) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: 'An active authenticated session is required to extract document text.',
+        }
+      }
+
+      const { data, error } = await supabase.functions.invoke<
+        DocumentExtractionResult & { error?: string }
+      >('extract-document', {
+        body: { documentId, forceReprocess },
+      })
+
+      if (error) {
+        let detailedMessage = error.message || 'Document extraction failed.'
+        const errWithContext = error as { context?: Response }
+        if (errWithContext.context && typeof errWithContext.context.json === 'function') {
+          try {
+            const body = (await errWithContext.context.json()) as { error?: string }
+            if (body?.error) {
+              detailedMessage = body.error
+            }
+          } catch {
+            // Fall back to default error message
+          }
+        }
+
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: detailedMessage,
+        }
+      }
+
+      if (!data?.success) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: data?.error || 'Document extraction returned an unexpected response.',
+        }
+      }
+
+      return {
+        data,
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected error during document extraction.',
+      }
+    }
+  }
+}
+
+export const aiService = new AiService()

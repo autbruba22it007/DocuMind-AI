@@ -1,0 +1,995 @@
+import { supabase, isSupabaseConfigured } from '../lib/supabase'
+import { SAMPLE_DOCUMENTS } from '../data/sampleData'
+import { mapDocumentRowToItem } from './mappers'
+import type { IDocumentService, ServiceResponse } from './types'
+import type { DocumentItem } from '../types'
+import type { DocumentFileType } from '../types/database'
+
+export interface DocumentContentRecord {
+  documentId: string
+  organizationId: string
+  extractedText: string
+  extractionStatus: 'in_progress' | 'completed' | 'failed'
+  extractionMethod: string | null
+  characterCount: number
+  errorMessage: string | null
+  leaseExpiresAt: string | null
+  processedAt: string | null
+}
+
+export function isExtractionLeaseActive(
+  docContent: DocumentContentRecord | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (!docContent || docContent.extractionStatus !== 'in_progress') {
+    return false
+  }
+  if (!docContent.leaseExpiresAt) {
+    return true
+  }
+  const expiresAtMs = Date.parse(docContent.leaseExpiresAt)
+  if (Number.isNaN(expiresAtMs)) {
+    return true
+  }
+  return expiresAtMs > nowMs
+}
+
+/**
+ * Sanitizes a filename to comply with the 3-segment Storage path convention:
+ * {organization_id}/{document_id}/{filename}
+ * Requirements: 1-255 chars, no slashes, no '..', no control characters.
+ */
+export function sanitizeStorageFilename(rawFilename: string): string {
+  // Replace slashes, backslashes and problematic characters with underscore
+  let name = rawFilename.replace(/[/\\?%*:|"<>]/g, '_').trim()
+  // Strip control characters (0x00-0x1F, 0x7F)
+  // eslint-disable-next-line no-control-regex
+  name = name.replace(/[\x00-\x1f\x7f]/g, '')
+  // Prevent path traversal sequences
+  name = name.replace(/\.{2,}/g, '.')
+  // Fallback if empty or single dot
+  if (!name || name === '.') {
+    name = `document-${Date.now()}`
+  }
+  // Enforce maximum segment length of 255 characters
+  if (name.length > 255) {
+    const extIndex = name.lastIndexOf('.')
+    if (extIndex > 0 && name.length - extIndex <= 10) {
+      const ext = name.slice(extIndex)
+      name = name.slice(0, 255 - ext.length) + ext
+    } else {
+      name = name.slice(0, 255)
+    }
+  }
+  return name
+}
+
+export const MAX_STORAGE_FILE_BYTES = 52_428_800 // 50 MB (matches storage.buckets.file_size_limit)
+export const MAX_NATIVE_EXTRACTION_BYTES = 20 * 1024 * 1024 // 20 MB (PDF/DOCX/XLSX native extraction)
+export const MAX_OCR_EXTRACTION_BYTES = 12 * 1024 * 1024 // 12 MB (IMAGE, TIFF, and scanned PDF OCR fallback)
+
+export const ALLOWED_UPLOAD_EXTENSIONS = [
+  '.pdf',
+  '.docx',
+  '.xlsx',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.tiff',
+  '.tif',
+] as const
+
+const EXTENSION_TO_MIME_MAP: Record<string, readonly string[]> = {
+  '.pdf': ['application/pdf', 'application/x-pdf'],
+  '.docx': ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  '.png': ['image/png'],
+  '.jpg': ['image/jpeg', 'image/pjpeg'],
+  '.jpeg': ['image/jpeg', 'image/pjpeg'],
+  '.tiff': ['image/tiff', 'image/x-tiff'],
+  '.tif': ['image/tiff', 'image/x-tiff'],
+}
+
+const EXTENSION_TO_FILE_TYPE: Record<string, DocumentFileType> = {
+  '.pdf': 'PDF',
+  '.docx': 'DOCX',
+  '.xlsx': 'XLSX',
+  '.png': 'IMAGE',
+  '.jpg': 'IMAGE',
+  '.jpeg': 'IMAGE',
+  '.tiff': 'SCAN',
+  '.tif': 'SCAN',
+}
+
+function getLowercaseExtension(filename: string): string {
+  const trimmed = filename.trim().toLowerCase()
+  const dotIndex = trimmed.lastIndexOf('.')
+  if (dotIndex <= 0 || dotIndex === trimmed.length - 1) {
+    return ''
+  }
+  return trimmed.slice(dotIndex)
+}
+
+function normalizeMimeType(rawMime: string): string {
+  return (rawMime || '').trim().toLowerCase().split(';')[0].trim()
+}
+
+/**
+ * Maps a file's extension and MIME type to public.document_file_type, or null if unsupported.
+ * Empty browser MIME types are permitted only when the file has a recognized supported extension.
+ */
+export function resolveDocumentFileType(file: File): DocumentFileType | null {
+  const ext = getLowercaseExtension(file.name)
+  const expectedMimes = EXTENSION_TO_MIME_MAP[ext]
+  if (!expectedMimes) {
+    return null
+  }
+
+  const mime = normalizeMimeType(file.type)
+  if (mime !== '' && !expectedMimes.includes(mime)) {
+    return null
+  }
+
+  return EXTENSION_TO_FILE_TYPE[ext] ?? null
+}
+
+export interface UploadFileValidationResult {
+  valid: boolean
+  fileType: DocumentFileType | null
+  error: string | null
+  extractionWarning: string | null
+}
+
+/**
+ * Validates file size, extension, and extension-to-MIME compatibility before upload,
+ * and computes non-blocking warnings when a file exceeds extraction size limits.
+ */
+export function validateUploadFile(file: File): UploadFileValidationResult {
+  if (file.size <= 0) {
+    return {
+      valid: false,
+      fileType: null,
+      error: `"${file.name}" is empty (0 bytes) and cannot be uploaded.`,
+      extractionWarning: null,
+    }
+  }
+
+  if (file.size > MAX_STORAGE_FILE_BYTES) {
+    return {
+      valid: false,
+      fileType: null,
+      error: `"${file.name}" exceeds the 50 MB Storage size limit.`,
+      extractionWarning: null,
+    }
+  }
+
+  const ext = getLowercaseExtension(file.name)
+  const expectedMimes = EXTENSION_TO_MIME_MAP[ext]
+  if (!expectedMimes) {
+    return {
+      valid: false,
+      fileType: null,
+      error: `"${file.name}" has an unsupported format. Allowed: PDF, DOCX, XLSX, PNG, JPEG, TIFF.`,
+      extractionWarning: null,
+    }
+  }
+
+  const mime = normalizeMimeType(file.type)
+  if (mime !== '' && !expectedMimes.includes(mime)) {
+    return {
+      valid: false,
+      fileType: null,
+      error: `"${file.name}" has a MIME type (${mime}) that does not match its ${ext} extension.`,
+      extractionWarning: null,
+    }
+  }
+
+  const fileType = EXTENSION_TO_FILE_TYPE[ext]
+  let extractionWarning: string | null = null
+
+  if (fileType === 'IMAGE' || fileType === 'SCAN') {
+    if (file.size > MAX_OCR_EXTRACTION_BYTES) {
+      extractionWarning =
+        'Exceeds the 12 MB OCR extraction limit. The file can be stored, but automatic text extraction will fail.'
+    }
+  } else if (fileType === 'PDF') {
+    if (file.size > MAX_NATIVE_EXTRACTION_BYTES) {
+      extractionWarning =
+        'Exceeds the 20 MB PDF extraction limit. The file can be stored, but automatic text extraction will fail.'
+    } else if (file.size > MAX_OCR_EXTRACTION_BYTES) {
+      extractionWarning =
+        'Between 12 MB and 20 MB: native PDF text extraction is supported, but scanned PDF OCR fallback is limited to 12 MB.'
+    }
+  } else if (file.size > MAX_NATIVE_EXTRACTION_BYTES) {
+    extractionWarning =
+      'Exceeds the 20 MB extraction limit. The file can be stored, but automatic text extraction will fail.'
+  }
+
+  return {
+    valid: true,
+    fileType,
+    error: null,
+    extractionWarning,
+  }
+}
+
+class DocumentService implements IDocumentService {
+  async getRecentDocuments(
+    orgId?: string,
+    limit = 10
+  ): Promise<ServiceResponse<DocumentItem[]>> {
+    // If Supabase is not configured, safely return mock data with illustrative flag
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: SAMPLE_DOCUMENTS.slice(0, limit),
+        status: SAMPLE_DOCUMENTS.length > 0 ? 'success' : 'empty',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    try {
+      let query = supabase
+        .from('documents')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(limit)
+
+      if (orgId) {
+        query = query.eq('organization_id', orgId)
+      }
+
+      const { data, error } = await query
+
+      if (error) {
+        // Fall back gracefully to sample data on query error, noting the error
+        return {
+          data: SAMPLE_DOCUMENTS.slice(0, limit),
+          status: 'error',
+          isFromDatabase: false,
+          error: `Database query failed: ${error.message}. Displaying fallback preview.`,
+        }
+      }
+
+      if (!data || data.length === 0) {
+        return {
+          data: [],
+          status: 'empty',
+          isFromDatabase: true,
+          error: null,
+        }
+      }
+
+      const items = data.map((row) => mapDocumentRowToItem(row))
+
+      return {
+        data: items,
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: SAMPLE_DOCUMENTS.slice(0, limit),
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unknown database error occurred.',
+      }
+    }
+  }
+
+  async getDocumentById(
+    id: string,
+    orgId?: string
+  ): Promise<ServiceResponse<DocumentItem | null>> {
+    if (!isSupabaseConfigured || !supabase) {
+      const found = SAMPLE_DOCUMENTS.find((d) => d.id === id) || null
+      return {
+        data: found,
+        status: found ? 'success' : 'empty',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    try {
+      let query = supabase.from('documents').select('*').eq('id', id)
+      if (orgId) {
+        query = query.eq('organization_id', orgId)
+      }
+
+      const { data, error } = await query.maybeSingle()
+
+      if (error) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: error.message,
+        }
+      }
+
+      if (!data) {
+        return {
+          data: null,
+          status: 'empty',
+          isFromDatabase: true,
+          error: null,
+        }
+      }
+
+      return {
+        data: mapDocumentRowToItem(data),
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Database error',
+      }
+    }
+  }
+
+  async createDocument(
+    doc: Partial<DocumentItem>,
+    orgId?: string
+  ): Promise<ServiceResponse<DocumentItem>> {
+    const fallbackItem: DocumentItem = {
+      id: doc.id || `doc-${Date.now()}`,
+      name: doc.name || 'Untitled Document.pdf',
+      size: doc.size || '1.0 MB',
+      fileType: doc.fileType || 'PDF',
+      collection: doc.collection || 'Legal & Contracts',
+      uploadedAt: 'Just now',
+      status: doc.status || 'processing',
+      confidenceScore: doc.confidenceScore || 95.0,
+      pages: doc.pages || 1,
+      extractedEntities: doc.extractedEntities || 0,
+      tags: doc.tags || [],
+    }
+
+    if (!isSupabaseConfigured || !supabase || !orgId) {
+      return {
+        data: fallbackItem,
+        status: 'success',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('documents')
+        .insert({
+          organization_id: orgId,
+          name: fallbackItem.name,
+          file_type: fallbackItem.fileType,
+          file_size_bytes: 1048576,
+          pages: fallbackItem.pages,
+          status: 'processing',
+          confidence_score: fallbackItem.confidenceScore,
+          extracted_entities_count: fallbackItem.extractedEntities,
+          tags: fallbackItem.tags,
+        })
+        .select()
+        .single()
+
+      if (error) {
+        return {
+          data: fallbackItem,
+          status: 'error',
+          isFromDatabase: false,
+          error: error.message,
+        }
+      }
+
+      return {
+        data: mapDocumentRowToItem(data, fallbackItem.collection),
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: fallbackItem,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Creation error',
+      }
+    }
+  }
+
+  async uploadDocument(
+    file: File,
+    orgId: string,
+    userId: string,
+    collectionName = 'General'
+  ): Promise<ServiceResponse<DocumentItem>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: null as unknown as DocumentItem,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Supabase client is not configured in this environment.',
+      }
+    }
+
+    if (!orgId || !userId) {
+      return {
+        data: null as unknown as DocumentItem,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Security violation: Both organization ID and user ID are strictly required.',
+      }
+    }
+
+    const validation = validateUploadFile(file)
+    if (!validation.valid || !validation.fileType) {
+      return {
+        data: null as unknown as DocumentItem,
+        status: 'error',
+        isFromDatabase: false,
+        error: validation.error || 'Unsupported file.',
+      }
+    }
+
+    const documentId = crypto.randomUUID()
+    const sanitizedFilename = sanitizeStorageFilename(file.name)
+    const storagePath = `${orgId}/${documentId}/${sanitizedFilename}`
+    const fileType = validation.fileType
+
+    try {
+      // Step 1: Pre-allocate document metadata in public.documents
+      // This is strictly required before uploading to Supabase Storage, because
+      // the Storage insert policy evaluates public.storage_doc_matches_org(name),
+      // which verifies the document record exists in public.documents.
+      const { data: insertedDoc, error: insertError } = await supabase
+        .from('documents')
+        .insert({
+          id: documentId,
+          organization_id: orgId,
+          name: file.name,
+          storage_path: storagePath,
+          file_type: fileType,
+          file_size_bytes: file.size,
+          pages: 1,
+          status: 'uploading',
+          uploaded_by: userId,
+          confidence_score: null,
+          extracted_entities_count: 0,
+          tags: ['Uploaded', collectionName],
+        })
+        .select()
+        .single()
+
+      if (insertError || !insertedDoc) {
+        return {
+          data: null as unknown as DocumentItem,
+          status: 'error',
+          isFromDatabase: false,
+          error: insertError
+            ? `Failed to register document metadata: ${insertError.message}`
+            : 'Failed to create document record in database.',
+        }
+      }
+
+      // Step 2: Upload actual binary File object to Supabase Storage bucket 'documents'
+      const { error: storageError } = await supabase.storage
+        .from('documents')
+        .upload(storagePath, file, {
+          contentType: file.type || undefined,
+          upsert: false,
+        })
+
+      if (storageError) {
+        // Attempt Storage cleanup if a partial object exists
+        try {
+          await supabase.storage.from('documents').remove([storagePath])
+        } catch {
+          // Best-effort cleanup
+        }
+
+        // Mark the metadata record as 'failed'
+        const { error: failUpdateError } = await supabase
+          .from('documents')
+          .update({ status: 'failed' })
+          .eq('id', documentId)
+          .eq('organization_id', orgId)
+
+        const failSuffix = failUpdateError
+          ? ` (Failed to update status: ${failUpdateError.message})`
+          : ''
+
+        return {
+          data: mapDocumentRowToItem(insertedDoc, collectionName),
+          status: 'error',
+          isFromDatabase: true,
+          error: `Storage upload failed: ${storageError.message}.${failSuffix}`,
+        }
+      }
+
+      // Step 3: On successful binary storage upload, transition status to 'processing'
+      const { data: updatedDoc, error: statusError } = await supabase
+        .from('documents')
+        .update({ status: 'processing' })
+        .eq('id', documentId)
+        .eq('organization_id', orgId)
+        .select()
+        .single()
+
+      if (statusError || !updatedDoc) {
+        return {
+          data: mapDocumentRowToItem(insertedDoc, collectionName),
+          status: 'success',
+          isFromDatabase: true,
+          error: statusError
+            ? `File uploaded, but status transition returned: ${statusError.message}`
+            : null,
+        }
+      }
+
+      // Step 4: Optional collection linkage if collection exists in database
+      try {
+        const { data: colRow } = await supabase
+          .from('collections')
+          .select('id')
+          .eq('organization_id', orgId)
+          .eq('name', collectionName)
+          .maybeSingle()
+
+        if (colRow) {
+          await supabase.from('collection_documents').insert({
+            organization_id: orgId,
+            collection_id: colRow.id,
+            document_id: documentId,
+          })
+        }
+      } catch {
+        // Non-blocking collection linkage
+      }
+
+      return {
+        data: mapDocumentRowToItem(updatedDoc, collectionName),
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: null as unknown as DocumentItem,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected upload error occurred.',
+      }
+    }
+  }
+
+  async getDocumentContent(
+    documentId: string,
+    orgId: string
+  ): Promise<ServiceResponse<DocumentContentRecord | null>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: null,
+        status: 'empty',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    if (!documentId || !orgId) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Document ID and organization ID are required.',
+      }
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('document_contents')
+        .select(
+          'document_id, organization_id, extracted_text, extraction_status, extraction_method, character_count, error_message, lease_expires_at, processed_at'
+        )
+        .eq('document_id', documentId)
+        .eq('organization_id', orgId)
+        .maybeSingle()
+
+      if (error) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: error.message,
+        }
+      }
+
+      if (!data) {
+        return {
+          data: null,
+          status: 'empty',
+          isFromDatabase: true,
+          error: null,
+        }
+      }
+
+      return {
+        data: {
+          documentId: data.document_id,
+          organizationId: data.organization_id,
+          extractedText: data.extracted_text,
+          extractionStatus: data.extraction_status,
+          extractionMethod: data.extraction_method,
+          characterCount: data.character_count,
+          errorMessage: data.error_message,
+          leaseExpiresAt: data.lease_expires_at ?? null,
+          processedAt: data.processed_at,
+        },
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Failed to load extracted content.',
+      }
+    }
+  }
+
+  async searchDocuments(
+    query: string,
+    orgId: string,
+    limit = 20
+  ): Promise<ServiceResponse<DocumentItem[]>> {
+    const trimmed = query.trim()
+
+    if (!isSupabaseConfigured || !supabase) {
+      const filtered = trimmed
+        ? SAMPLE_DOCUMENTS.filter(
+            (doc) =>
+              doc.name.toLowerCase().includes(trimmed.toLowerCase()) ||
+              doc.collection.toLowerCase().includes(trimmed.toLowerCase()) ||
+              doc.tags?.some((t) => t.toLowerCase().includes(trimmed.toLowerCase()))
+          ).slice(0, limit)
+        : SAMPLE_DOCUMENTS.slice(0, limit)
+      return {
+        data: filtered,
+        status: filtered.length > 0 ? 'success' : 'empty',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    if (!orgId) {
+      return {
+        data: [],
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Active organization is required to search documents.',
+      }
+    }
+
+    if (!trimmed) {
+      return {
+        data: [],
+        status: 'empty',
+        isFromDatabase: true,
+        error: null,
+      }
+    }
+
+    try {
+      const escaped = trimmed.replace(/[%_\\]/g, '\\$&')
+      const { data, error } = await supabase
+        .from('documents')
+        .select('*')
+        .eq('organization_id', orgId)
+        .ilike('name', `%${escaped}%`)
+        .order('created_at', { ascending: false })
+        .limit(limit)
+
+      if (error) {
+        return {
+          data: [],
+          status: 'error',
+          isFromDatabase: false,
+          error: `Search failed: ${error.message}`,
+        }
+      }
+
+      if (!data || data.length === 0) {
+        return {
+          data: [],
+          status: 'empty',
+          isFromDatabase: true,
+          error: null,
+        }
+      }
+
+      return {
+        data: data.map((row) => mapDocumentRowToItem(row)),
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: [],
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected error during document search.',
+      }
+    }
+  }
+
+  async getSignedPreviewUrl(
+    storagePath: string,
+    expiresIn = 120
+  ): Promise<ServiceResponse<string | null>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Preview requires a configured Supabase Storage connection.',
+      }
+    }
+
+    if (!storagePath || !storagePath.trim()) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'This document does not have an associated file in Storage.',
+      }
+    }
+
+    try {
+      const { data, error } = await supabase.storage
+        .from('documents')
+        .createSignedUrl(storagePath, expiresIn)
+
+      if (error || !data?.signedUrl) {
+        const msg = error?.message || 'Unable to generate temporary preview URL.'
+        const isNotFound = msg.toLowerCase().includes('not found') || msg.toLowerCase().includes('404')
+        const isDenied =
+          msg.toLowerCase().includes('permission') ||
+          msg.toLowerCase().includes('unauthorized') ||
+          msg.toLowerCase().includes('403')
+
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: isNotFound
+            ? 'File not found in Storage. It may have been removed.'
+            : isDenied
+              ? 'Permission denied: you do not have access to preview this file.'
+              : `Preview unavailable: ${msg}`,
+        }
+      }
+
+      return {
+        data: data.signedUrl,
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Failed to generate preview URL.',
+      }
+    }
+  }
+
+  async downloadDocument(
+    storagePath: string,
+    fileName: string
+  ): Promise<ServiceResponse<boolean>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: false,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Download requires a configured Supabase Storage connection.',
+      }
+    }
+
+    if (!storagePath || !storagePath.trim()) {
+      return {
+        data: false,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'This document does not have an associated file in Storage.',
+      }
+    }
+
+    let objectUrl: string | null = null
+    try {
+      const { data, error } = await supabase.storage.from('documents').download(storagePath)
+
+      if (error || !data) {
+        const msg = error?.message || 'File download failed.'
+        const isNotFound = msg.toLowerCase().includes('not found') || msg.toLowerCase().includes('404')
+        const isDenied =
+          msg.toLowerCase().includes('permission') ||
+          msg.toLowerCase().includes('unauthorized') ||
+          msg.toLowerCase().includes('403')
+
+        return {
+          data: false,
+          status: 'error',
+          isFromDatabase: false,
+          error: isNotFound
+            ? 'File not found in Storage. It may have been deleted.'
+            : isDenied
+              ? 'Permission denied: you do not have access to download this file.'
+              : `Download failed: ${msg}`,
+        }
+      }
+
+      objectUrl = URL.createObjectURL(data)
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = fileName || 'document'
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+
+      return {
+        data: true,
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: false,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected error downloading file.',
+      }
+    } finally {
+      if (objectUrl) {
+        const urlToRevoke = objectUrl
+        setTimeout(() => URL.revokeObjectURL(urlToRevoke), 1000)
+      }
+    }
+  }
+
+  async deleteDocument(
+    id: string,
+    orgId?: string,
+    storagePath?: string | null
+  ): Promise<ServiceResponse<boolean>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: true,
+        status: 'success',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    if (!id || !orgId) {
+      return {
+        data: false,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Security violation: both document ID and organization ID are required for deletion.',
+      }
+    }
+
+    try {
+      // Step 1: Retrieve and validate the document record using id and orgId
+      const { data: docRow, error: fetchError } = await supabase
+        .from('documents')
+        .select('id, storage_path')
+        .eq('id', id)
+        .eq('organization_id', orgId)
+        .maybeSingle()
+
+      if (fetchError) {
+        return {
+          data: false,
+          status: 'error',
+          isFromDatabase: false,
+          error: `Failed to verify document before deletion: ${fetchError.message}`,
+        }
+      }
+
+      if (!docRow) {
+        return {
+          data: false,
+          status: 'error',
+          isFromDatabase: false,
+          error: 'Document not found in this organization or access denied.',
+        }
+      }
+
+      const resolvedStoragePath = storagePath ?? docRow.storage_path
+
+      // Step 2: If a storage path exists, remove the binary object from private Storage FIRST.
+      // Stopping before DB deletion prevents orphaned binary files in Storage if RLS blocks removal.
+      if (resolvedStoragePath) {
+        const { data: removedObjects, error: storageError } = await supabase.storage
+          .from('documents')
+          .remove([resolvedStoragePath])
+
+        if (storageError) {
+          return {
+            data: false,
+            status: 'error',
+            isFromDatabase: false,
+            error: `Storage deletion failed: ${storageError.message}. Database record was preserved.`,
+          }
+        }
+
+        // Supabase Storage returns an empty array when RLS silently filters the deletion
+        if (!removedObjects || removedObjects.length === 0) {
+          return {
+            data: false,
+            status: 'error',
+            isFromDatabase: false,
+            error:
+              'Storage file could not be deleted (permission denied by Storage policy or file missing). Database record was preserved.',
+          }
+        }
+      }
+
+      // Step 3: Delete the database metadata record and verify a row was actually removed
+      const { data: deletedRows, error: dbError } = await supabase
+        .from('documents')
+        .delete()
+        .eq('id', id)
+        .eq('organization_id', orgId)
+        .select('id')
+
+      if (dbError) {
+        return {
+          data: false,
+          status: 'error',
+          isFromDatabase: false,
+          error: `Partial failure: the file was removed from Storage, but database metadata deletion failed (${dbError.message}). Retry deletion or contact an administrator.`,
+        }
+      }
+
+      if (!deletedRows || deletedRows.length === 0) {
+        return {
+          data: false,
+          status: 'error',
+          isFromDatabase: false,
+          error:
+            'Partial failure: the file was removed from Storage, but the database record could not be deleted (permission denied or already removed).',
+        }
+      }
+
+      return {
+        data: true,
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: false,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected error during document deletion.',
+      }
+    }
+  }
+}
+
+export const documentService = new DocumentService()
