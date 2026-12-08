@@ -218,18 +218,18 @@ export interface Database {
             referencedColumns: ['id']
           },
           {
-            foreignKeyName: 'collection_documents_collection_id_fkey'
-            columns: ['collection_id']
+            foreignKeyName: 'fk_collection_docs_collection'
+            columns: ['collection_id', 'organization_id']
             isOneToOne: false
             referencedRelation: 'collections'
-            referencedColumns: ['id']
+            referencedColumns: ['id', 'organization_id']
           },
           {
-            foreignKeyName: 'collection_documents_document_id_fkey'
-            columns: ['document_id']
+            foreignKeyName: 'fk_collection_docs_document'
+            columns: ['document_id', 'organization_id']
             isOneToOne: false
             referencedRelation: 'documents'
-            referencedColumns: ['id']
+            referencedColumns: ['id', 'organization_id']
           }
         ]
       }

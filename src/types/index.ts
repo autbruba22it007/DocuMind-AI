@@ -37,6 +37,7 @@ export interface CollectionItem {
   color?: string
   documentCount?: number
   isDefault?: boolean
+  createdBy?: string | null
   createdAt?: string
 }
 

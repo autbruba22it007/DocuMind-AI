@@ -9,6 +9,7 @@ import { GlobalSearchModal } from './components/layout/GlobalSearchModal'
 import { OverviewPage } from './components/overview/OverviewPage'
 import { DocumentsPage } from './components/documents/DocumentsPage'
 import { AiAssistantPage } from './components/ai-assistant/AiAssistantPage'
+import { CollectionsPage } from './components/collections/CollectionsPage'
 import { FeaturePlaceholder } from './components/placeholder/FeaturePlaceholder'
 import { DocumentDetailModal } from './components/overview/DocumentDetailModal'
 import { metricsService, type CatalogStorageSummary } from './services/metricsService'
@@ -212,6 +213,14 @@ function AppShell() {
               onConsumeInitialPrompt={() => setPendingAssistantPrompt(null)}
               onNavigateTab={setCurrentTab}
               onWorkspaceDataChanged={() => setOverviewRefreshKey((k) => k + 1)}
+            />
+          ) : currentTab === 'collections' ? (
+            <CollectionsPage
+              key={currentOrganization?.id ?? 'no-org'}
+              orgId={currentOrganization?.id}
+              refreshTrigger={overviewRefreshKey}
+              onWorkspaceDataChanged={() => setOverviewRefreshKey((k) => k + 1)}
+              onNavigateTab={setCurrentTab}
             />
           ) : (
             <FeaturePlaceholder
