@@ -24,8 +24,6 @@ export const AiAssistantEntry: React.FC<AiAssistantEntryProps> = ({
   onPromptSubmit,
 }) => {
   const [prompt, setPrompt] = useState('')
-  const [simulatedAnswer, setSimulatedAnswer] = useState<string | null>(null)
-  const [isAnswering, setIsAnswering] = useState(false)
   const [isTestingConnection, setIsTestingConnection] = useState(false)
   const [connectionResult, setConnectionResult] = useState<GeminiConnectionTestResult | null>(null)
   const [connectionError, setConnectionError] = useState<string | null>(null)
@@ -47,19 +45,15 @@ export const AiAssistantEntry: React.FC<AiAssistantEntryProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (!prompt.trim()) return
+    const trimmed = prompt.trim()
+    if (!trimmed) return
 
     if (onPromptSubmit) {
-      onPromptSubmit(prompt)
+      onPromptSubmit(trimmed)
+    } else {
+      onOpenAssistantTab()
     }
-
-    setIsAnswering(true)
-    setTimeout(() => {
-      setIsAnswering(false)
-      setSimulatedAnswer(
-        `Based on indexed documents (Master_Services_Agreement_Q3_2026.pdf & SOC2_Type_II_Compliance_Report_2026.pdf), DocuMind AI identified 3 key clauses: (1) Mutual liability capped at 12x monthly fees; (2) Data residency restricted to US-East; (3) 30-day cure period for SLA breach.`
-      )
-    }, 700)
+    setPrompt('')
   }
 
   const handleSelectSuggestion = (suggestedPrompt: string) => {
@@ -83,7 +77,7 @@ export const AiAssistantEntry: React.FC<AiAssistantEntryProps> = ({
               </Badge>
             </div>
             <p className="text-xs text-indigo-200/80 mt-0.5">
-              Ask questions across 2,845 indexed documents, structured entities, and audit reports.
+              Ask evidence-grounded questions across your organization&apos;s extracted documents.
             </p>
           </div>
         </div>
@@ -92,7 +86,7 @@ export const AiAssistantEntry: React.FC<AiAssistantEntryProps> = ({
           onClick={onOpenAssistantTab}
           className="self-start md:self-auto text-xs font-semibold text-indigo-300 hover:text-white flex items-center gap-1.5 transition-colors group"
         >
-          <span>Open Full Studio</span>
+          <span>Open AI Assistant</span>
           <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
         </button>
       </div>
@@ -114,7 +108,6 @@ export const AiAssistantEntry: React.FC<AiAssistantEntryProps> = ({
             <Button
               type="submit"
               size="sm"
-              isLoading={isAnswering}
               disabled={!prompt.trim()}
               className="bg-indigo-600 hover:bg-indigo-500 text-white border-0 py-1.5 px-3 text-xs shadow-xs"
             >
@@ -124,38 +117,6 @@ export const AiAssistantEntry: React.FC<AiAssistantEntryProps> = ({
           </div>
         </div>
       </form>
-
-      {/* Simulated Quick Answer Preview if submitted */}
-      {simulatedAnswer && (
-        <div className="mt-4 p-3.5 rounded-lg bg-indigo-950/80 border border-indigo-700/50 text-xs text-indigo-100 flex items-start gap-3 animate-fade-in">
-          <div className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
-            <CheckCircle className="w-3.5 h-3.5" />
-          </div>
-          <div className="flex-1">
-            <div className="font-semibold text-white mb-1 flex items-center gap-2">
-              <span>DocuMind Analysis</span>
-              <span className="text-[10px] text-indigo-300 font-normal">
-                (Illustrative AI synthesis)
-              </span>
-            </div>
-            <p className="leading-relaxed text-indigo-200">{simulatedAnswer}</p>
-            <div className="mt-2 flex items-center gap-3 text-[11px] text-indigo-400">
-              <button
-                onClick={onOpenAssistantTab}
-                className="hover:text-white underline underline-offset-2"
-              >
-                Continue in AI Assistant Studio →
-              </button>
-              <button
-                onClick={() => setSimulatedAnswer(null)}
-                className="hover:text-slate-300"
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Suggested Prompt Chips */}
       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">

@@ -26,6 +26,7 @@ import type { DocumentItem, NavigationTab, MetricCardData, ActivityItem } from '
 
 interface OverviewPageProps {
   onNavigateTab: (tab: NavigationTab) => void
+  onAskAiPrompt?: (prompt: string) => void
   orgId?: string
   refreshTrigger?: number
   onWorkspaceDataChanged?: () => void
@@ -33,6 +34,7 @@ interface OverviewPageProps {
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
   onNavigateTab,
+  onAskAiPrompt,
   orgId: propOrgId,
   refreshTrigger = 0,
   onWorkspaceDataChanged,
@@ -261,6 +263,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           <section aria-label="DocuMind AI Assistant Bar">
             <AiAssistantEntry
               onOpenAssistantTab={() => onNavigateTab('ai-assistant')}
+              onPromptSubmit={onAskAiPrompt}
             />
           </section>
 
@@ -290,6 +293,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
               onViewDocument={handleViewDocument}
               onUploadClick={() => setIsUploadOpen(true)}
               onDocumentDeleted={handleDocumentDeleted}
+              onViewAllClick={() => onNavigateTab('documents')}
               isLoading={effectiveLoading}
               isFromDatabase={isFromDatabase}
             />

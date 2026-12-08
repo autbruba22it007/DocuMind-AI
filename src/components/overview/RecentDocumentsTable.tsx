@@ -26,6 +26,7 @@ interface RecentDocumentsTableProps {
   onViewDocument: (doc: DocumentItem) => void
   onUploadClick: () => void
   onDocumentDeleted?: (doc: DocumentItem) => void
+  onViewAllClick?: () => void
   isLoading?: boolean
   isFromDatabase?: boolean
 }
@@ -35,6 +36,7 @@ export const RecentDocumentsTable: React.FC<RecentDocumentsTableProps> = ({
   onViewDocument,
   onUploadClick,
   onDocumentDeleted,
+  onViewAllClick,
   isLoading = false,
   isFromDatabase = false,
 }) => {
@@ -147,6 +149,15 @@ export const RecentDocumentsTable: React.FC<RecentDocumentsTableProps> = ({
             <Badge variant={isFromDatabase ? 'success' : 'neutral'} size="sm">
               {isFromDatabase ? 'Supabase' : 'Sample'}
             </Badge>
+            {onViewAllClick && (
+              <button
+                type="button"
+                onClick={onViewAllClick}
+                className="text-xs font-medium text-indigo-600 hover:text-indigo-700 ml-1 transition-colors"
+              >
+                View all →
+              </button>
+            )}
           </div>
           <CardDescription>
             Ingested files, confidence scores, and schema extraction statuses

@@ -7,6 +7,8 @@ import { Sidebar } from './components/layout/Sidebar'
 import { Header } from './components/layout/Header'
 import { GlobalSearchModal } from './components/layout/GlobalSearchModal'
 import { OverviewPage } from './components/overview/OverviewPage'
+import { DocumentsPage } from './components/documents/DocumentsPage'
+import { AiAssistantPage } from './components/ai-assistant/AiAssistantPage'
 import { FeaturePlaceholder } from './components/placeholder/FeaturePlaceholder'
 import { DocumentDetailModal } from './components/overview/DocumentDetailModal'
 import { metricsService, type CatalogStorageSummary } from './services/metricsService'
@@ -21,6 +23,7 @@ function AppShell() {
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false)
   const [isSearchOpen, setIsSearchOpen] = useState(false)
   const [searchedDoc, setSearchedDoc] = useState<DocumentItem | null>(null)
+  const [pendingAssistantPrompt, setPendingAssistantPrompt] = useState<string | null>(null)
   const [overviewRefreshKey, setOverviewRefreshKey] = useState(0)
   const [pendingReviewCount, setPendingReviewCount] = useState<number | null>(null)
   const [pendingReviewLoading, setPendingReviewLoading] = useState(false)
@@ -185,8 +188,29 @@ function AppShell() {
           {currentTab === 'overview' ? (
             <OverviewPage
               onNavigateTab={setCurrentTab}
+              onAskAiPrompt={(prompt) => {
+                setPendingAssistantPrompt(prompt)
+                setCurrentTab('ai-assistant')
+              }}
               orgId={currentOrganization?.id}
               refreshTrigger={overviewRefreshKey}
+              onWorkspaceDataChanged={() => setOverviewRefreshKey((k) => k + 1)}
+            />
+          ) : currentTab === 'documents' ? (
+            <DocumentsPage
+              key={currentOrganization?.id ?? 'no-org'}
+              orgId={currentOrganization?.id}
+              refreshTrigger={overviewRefreshKey}
+              onWorkspaceDataChanged={() => setOverviewRefreshKey((k) => k + 1)}
+              onNavigateTab={setCurrentTab}
+            />
+          ) : currentTab === 'ai-assistant' ? (
+            <AiAssistantPage
+              key={`${user?.id ?? 'anon'}:${currentOrganization?.id ?? 'no-org'}`}
+              orgId={currentOrganization?.id}
+              initialPrompt={pendingAssistantPrompt}
+              onConsumeInitialPrompt={() => setPendingAssistantPrompt(null)}
+              onNavigateTab={setCurrentTab}
               onWorkspaceDataChanged={() => setOverviewRefreshKey((k) => k + 1)}
             />
           ) : (

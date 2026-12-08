@@ -28,6 +28,46 @@ export interface DocumentExtractionResult {
   partialSyncWarning?: string | null
 }
 
+export type AiAssistantRole = 'user' | 'assistant'
+
+export interface AiConversationTurn {
+  role: AiAssistantRole
+  content: string
+}
+
+export interface AiCitation {
+  documentId: string
+  documentName: string
+  excerpt: string
+  page: number | null
+}
+
+export interface AiContextStats {
+  scope: 'selected' | 'workspace'
+  totalAvailableDocuments: number
+  documentsConsidered: number
+  documentsIncluded: number
+  documentsOmitted: number
+  truncatedDocuments: number
+  totalContextChars: number
+}
+
+export interface AskDocumentsParams {
+  organizationId: string
+  question: string
+  documentIds?: string[]
+  conversationHistory?: AiConversationTurn[]
+}
+
+export interface AskDocumentsResult {
+  success: boolean
+  answer: string
+  citations: AiCitation[]
+  notFoundInDocuments: boolean
+  model: string
+  contextStats: AiContextStats
+}
+
 class AiService {
   async testGeminiConnection(): Promise<ServiceResponse<GeminiConnectionTestResult | null>> {
     if (!isSupabaseConfigured || !supabase) {
@@ -190,6 +230,124 @@ class AiService {
         status: 'error',
         isFromDatabase: false,
         error: err instanceof Error ? err.message : 'Unexpected error during document extraction.',
+      }
+    }
+  }
+
+  /**
+   * Sends a grounded question to the authenticated `ai-assistant` Edge Function.
+   */
+  async askDocuments(
+    params: AskDocumentsParams
+  ): Promise<ServiceResponse<AskDocumentsResult | null>> {
+    if (!isSupabaseConfigured || !supabase) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Supabase client is not configured in this environment.',
+      }
+    }
+
+    const organizationId = params.organizationId?.trim() ?? ''
+    const question = params.question?.trim() ?? ''
+
+    if (!organizationId) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'An active organization is required to query documents.',
+      }
+    }
+
+    if (!question) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Please enter a question for the AI Assistant.',
+      }
+    }
+
+    try {
+      const {
+        data: { session },
+        error: sessionError,
+      } = await supabase.auth.getSession()
+
+      if (sessionError || !session) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: 'An active authenticated session is required to use the AI Assistant.',
+        }
+      }
+
+      const { data, error } = await supabase.functions.invoke<
+        AskDocumentsResult & { error?: string }
+      >('ai-assistant', {
+        body: {
+          organizationId,
+          question,
+          documentIds: params.documentIds?.length ? params.documentIds : undefined,
+          conversationHistory: params.conversationHistory?.length
+            ? params.conversationHistory
+            : undefined,
+        },
+      })
+
+      if (error) {
+        let detailedMessage = error.message || 'AI Assistant request failed.'
+        const errWithContext = error as { context?: Response }
+        if (errWithContext.context && typeof errWithContext.context.json === 'function') {
+          try {
+            const body = (await errWithContext.context.json()) as { error?: string }
+            if (body?.error) {
+              detailedMessage = body.error
+            }
+          } catch {
+            // Fall back to default error message
+          }
+        }
+
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: detailedMessage,
+        }
+      }
+
+      if (!data?.success || typeof data.answer !== 'string' || !data.contextStats) {
+        return {
+          data: null,
+          status: 'error',
+          isFromDatabase: false,
+          error: data?.error || 'AI Assistant returned an unexpected response.',
+        }
+      }
+
+      return {
+        data: {
+          success: true,
+          answer: data.answer,
+          citations: Array.isArray(data.citations) ? data.citations : [],
+          notFoundInDocuments: Boolean(data.notFoundInDocuments),
+          model: data.model || 'gemini',
+          contextStats: data.contextStats,
+        },
+        status: 'success',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: null,
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected error querying AI Assistant.',
       }
     }
   }

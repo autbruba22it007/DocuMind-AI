@@ -48,8 +48,8 @@ interface NavItemConfig {
 
 const NAV_ITEMS: NavItemConfig[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, group: 'core' },
-  { id: 'documents', label: 'Documents', icon: FileText, comingSoon: true, group: 'core' },
-  { id: 'ai-assistant', label: 'AI Assistant', icon: Sparkles, comingSoon: true, group: 'core' },
+  { id: 'documents', label: 'Documents', icon: FileText, group: 'core' },
+  { id: 'ai-assistant', label: 'AI Assistant', icon: Sparkles, group: 'core' },
   { id: 'collections', label: 'Collections', icon: FolderTree, comingSoon: true, group: 'core' },
 
   { id: 'extraction-studio', label: 'Extraction Studio', icon: ScanText, comingSoon: true, group: 'ai-ops' },

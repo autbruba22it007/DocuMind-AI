@@ -3,7 +3,77 @@ import { SAMPLE_DOCUMENTS } from '../data/sampleData'
 import { mapDocumentRowToItem } from './mappers'
 import type { IDocumentService, ServiceResponse } from './types'
 import type { DocumentItem } from '../types'
-import type { DocumentFileType } from '../types/database'
+import type { DocumentFileType, DocumentProcessingStatus } from '../types/database'
+
+export type DocumentSortField = 'created_at' | 'name' | 'file_size_bytes' | 'status'
+export type DocumentSortDirection = 'asc' | 'desc'
+
+export interface ListDocumentsOptions {
+  page?: number
+  pageSize?: number
+  search?: string
+  status?: DocumentProcessingStatus | 'all'
+  fileType?: DocumentFileType | 'all'
+  sortBy?: DocumentSortField
+  sortDir?: DocumentSortDirection
+}
+
+export interface DocumentPaginationMeta {
+  page: number
+  pageSize: number
+  totalCount: number
+  totalPages: number
+  hasNextPage: boolean
+  hasPreviousPage: boolean
+}
+
+export interface ListDocumentsResult {
+  items: DocumentItem[]
+  pagination: DocumentPaginationMeta
+}
+
+const DEFAULT_LIST_PAGE_SIZE = 20
+const MAX_LIST_PAGE_SIZE = 100
+
+const VALID_DOCUMENT_STATUSES: ReadonlySet<DocumentProcessingStatus> = new Set([
+  'uploading',
+  'processing',
+  'processed',
+  'review_required',
+  'failed',
+])
+
+const VALID_DOCUMENT_FILE_TYPES: ReadonlySet<DocumentFileType> = new Set([
+  'PDF',
+  'DOCX',
+  'XLSX',
+  'SCAN',
+  'IMAGE',
+])
+
+const VALID_SORT_FIELDS: ReadonlySet<DocumentSortField> = new Set([
+  'created_at',
+  'name',
+  'file_size_bytes',
+  'status',
+])
+
+function buildPaginationMeta(
+  page: number,
+  pageSize: number,
+  totalCount: number
+): DocumentPaginationMeta {
+  const safeTotal = Math.max(0, totalCount)
+  const totalPages = safeTotal === 0 ? 0 : Math.ceil(safeTotal / pageSize)
+  return {
+    page,
+    pageSize,
+    totalCount: safeTotal,
+    totalPages,
+    hasNextPage: totalPages > 0 && page < totalPages,
+    hasPreviousPage: totalPages > 0 && page > 1,
+  }
+}
 
 export interface DocumentContentRecord {
   documentId: string
@@ -214,6 +284,160 @@ export function validateUploadFile(file: File): UploadFileValidationResult {
 }
 
 class DocumentService implements IDocumentService {
+  /**
+   * Lists organization-scoped documents with server-side filtering, sorting, and pagination.
+   * Never falls back to SAMPLE_DOCUMENTS when Supabase is configured.
+   */
+  async listDocuments(
+    orgId: string,
+    options: ListDocumentsOptions = {}
+  ): Promise<ServiceResponse<ListDocumentsResult>> {
+    const page =
+      typeof options.page === 'number' && Number.isFinite(options.page) && options.page >= 1
+        ? Math.floor(options.page)
+        : 1
+
+    const pageSize =
+      typeof options.pageSize === 'number' &&
+      Number.isFinite(options.pageSize) &&
+      options.pageSize >= 1
+        ? Math.min(MAX_LIST_PAGE_SIZE, Math.floor(options.pageSize))
+        : DEFAULT_LIST_PAGE_SIZE
+
+    const trimmedSearch = options.search?.trim() ?? ''
+    const statusFilter =
+      options.status && options.status !== 'all' && VALID_DOCUMENT_STATUSES.has(options.status)
+        ? options.status
+        : null
+    const fileTypeFilter =
+      options.fileType &&
+      options.fileType !== 'all' &&
+      VALID_DOCUMENT_FILE_TYPES.has(options.fileType)
+        ? options.fileType
+        : null
+    const sortBy: DocumentSortField =
+      options.sortBy && VALID_SORT_FIELDS.has(options.sortBy) ? options.sortBy : 'created_at'
+    const sortDir: DocumentSortDirection = options.sortDir === 'asc' ? 'asc' : 'desc'
+
+    if (!isSupabaseConfigured || !supabase) {
+      let filtered = [...SAMPLE_DOCUMENTS]
+      if (trimmedSearch) {
+        const lower = trimmedSearch.toLowerCase()
+        filtered = filtered.filter(
+          (doc) =>
+            doc.name.toLowerCase().includes(lower) ||
+            doc.collection.toLowerCase().includes(lower) ||
+            doc.tags?.some((t) => t.toLowerCase().includes(lower))
+        )
+      }
+      if (statusFilter) {
+        const mappedStatus = statusFilter === 'uploading' ? 'processing' : statusFilter
+        filtered = filtered.filter((doc) => doc.status === mappedStatus)
+      }
+      if (fileTypeFilter) {
+        filtered = filtered.filter((doc) => doc.fileType === fileTypeFilter)
+      }
+      if (sortBy === 'name') {
+        filtered.sort((a, b) =>
+          sortDir === 'asc' ? a.name.localeCompare(b.name) : b.name.localeCompare(a.name)
+        )
+      } else if (sortBy === 'status') {
+        filtered.sort((a, b) =>
+          sortDir === 'asc' ? a.status.localeCompare(b.status) : b.status.localeCompare(a.status)
+        )
+      }
+      const totalCount = filtered.length
+      const start = (page - 1) * pageSize
+      const pageItems = filtered.slice(start, start + pageSize)
+      return {
+        data: {
+          items: pageItems,
+          pagination: buildPaginationMeta(page, pageSize, totalCount),
+        },
+        status: pageItems.length > 0 ? 'success' : 'empty',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    const normalizedOrgId = orgId?.trim() ?? ''
+    if (!normalizedOrgId) {
+      return {
+        data: {
+          items: [],
+          pagination: buildPaginationMeta(page, pageSize, 0),
+        },
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Active organization is required to list documents.',
+      }
+    }
+
+    const from = (page - 1) * pageSize
+    const to = from + pageSize - 1
+
+    try {
+      let query = supabase
+        .from('documents')
+        .select('*', { count: 'exact' })
+        .eq('organization_id', normalizedOrgId)
+
+      if (trimmedSearch) {
+        const escaped = trimmedSearch.replace(/[%_\\]/g, '\\$&')
+        query = query.ilike('name', `%${escaped}%`)
+      }
+
+      if (statusFilter) {
+        query = query.eq('status', statusFilter)
+      }
+
+      if (fileTypeFilter) {
+        query = query.eq('file_type', fileTypeFilter)
+      }
+
+      const { data, count, error } = await query
+        .order(sortBy, { ascending: sortDir === 'asc' })
+        .order('id', { ascending: false })
+        .range(from, to)
+
+      if (error) {
+        return {
+          data: {
+            items: [],
+            pagination: buildPaginationMeta(page, pageSize, 0),
+          },
+          status: 'error',
+          isFromDatabase: false,
+          error: `Failed to load documents: ${error.message}`,
+        }
+      }
+
+      const rows = data ?? []
+      const totalCount = typeof count === 'number' ? count : rows.length
+      const items = rows.map((row) => mapDocumentRowToItem(row))
+
+      return {
+        data: {
+          items,
+          pagination: buildPaginationMeta(page, pageSize, totalCount),
+        },
+        status: items.length > 0 ? 'success' : 'empty',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: {
+          items: [],
+          pagination: buildPaginationMeta(page, pageSize, 0),
+        },
+        status: 'error',
+        isFromDatabase: false,
+        error: err instanceof Error ? err.message : 'Unexpected error while listing documents.',
+      }
+    }
+  }
+
   async getRecentDocuments(
     orgId?: string,
     limit = 10
