@@ -1,9 +1,14 @@
 import { supabase, isSupabaseConfigured } from '../lib/supabase'
 import { SAMPLE_DOCUMENTS } from '../data/sampleData'
-import { mapDocumentRowToItem } from './mappers'
+import { mapDocumentRowToItem, formatBytes } from './mappers'
 import type { IDocumentService, ServiceResponse } from './types'
 import type { DocumentItem } from '../types'
-import type { DocumentFileType, DocumentProcessingStatus } from '../types/database'
+import type {
+  DocumentFileType,
+  DocumentProcessingStatus,
+  ExtractionMethod,
+  ExtractionStatus,
+} from '../types/database'
 
 export type DocumentSortField = 'created_at' | 'name' | 'file_size_bytes' | 'status'
 export type DocumentSortDirection = 'asc' | 'desc'
@@ -30,6 +35,119 @@ export interface DocumentPaginationMeta {
 export interface ListDocumentsResult {
   items: DocumentItem[]
   pagination: DocumentPaginationMeta
+}
+
+export type ExtractionRecordStatus = ExtractionStatus | 'not_extracted'
+export type ExtractionStatusFilter = ExtractionRecordStatus | 'all'
+export type ExtractionSortField = 'name' | 'created_at' | 'processed_at' | 'status'
+
+export interface ExtractionRecord {
+  documentId: string
+  organizationId: string
+  documentName: string
+  fileType: DocumentFileType
+  fileSizeBytes: number
+  fileSizeFormatted: string
+  pages: number
+  documentStatus: DocumentProcessingStatus
+  uploadedAt: string
+  storagePath: string | null
+  uploadedBy: string | null
+  extractionStatus: ExtractionRecordStatus
+  extractionMethod: ExtractionMethod | null
+  characterCount: number
+  errorMessage: string | null
+  leaseExpiresAt: string | null
+  processedAt: string | null
+  updatedAt: string
+}
+
+export interface ExtractionListOptions {
+  page?: number
+  pageSize?: number
+  search?: string
+  extractionStatus?: ExtractionStatusFilter
+  extractionMethod?: ExtractionMethod | 'all'
+  sortBy?: ExtractionSortField
+  sortDir?: DocumentSortDirection
+}
+
+export interface ExtractionListResult {
+  items: ExtractionRecord[]
+  pagination: DocumentPaginationMeta
+}
+
+const VALID_EXTRACTION_STATUSES: ReadonlySet<ExtractionRecordStatus> = new Set([
+  'completed',
+  'in_progress',
+  'failed',
+  'not_extracted',
+])
+
+const VALID_EXTRACTION_METHODS: ReadonlySet<ExtractionMethod> = new Set([
+  'pdf_native',
+  'docx_xml',
+  'xlsx_sheet',
+  'gemini_ocr',
+  'tiff_ocr',
+])
+
+const VALID_EXTRACTION_SORT_FIELDS: ReadonlySet<ExtractionSortField> = new Set([
+  'name',
+  'created_at',
+  'processed_at',
+  'status',
+])
+
+interface DocumentTelemetryRow {
+  id: string
+  organization_id: string
+  name: string
+  file_type: DocumentFileType
+  file_size_bytes: number
+  pages: number
+  status: DocumentProcessingStatus
+  storage_path: string | null
+  uploaded_by: string | null
+  created_at: string
+  updated_at: string
+}
+
+interface ContentTelemetryRow {
+  document_id: string
+  extraction_status: ExtractionStatus
+  extraction_method: ExtractionMethod | null
+  character_count: number
+  error_message: string | null
+  lease_expires_at: string | null
+  processed_at: string | null
+  updated_at: string
+}
+
+function mapToExtractionRecord(
+  doc: DocumentTelemetryRow,
+  content: ContentTelemetryRow | null
+): ExtractionRecord {
+  return {
+    documentId: doc.id,
+    organizationId: doc.organization_id,
+    documentName: doc.name,
+    fileType: doc.file_type,
+    fileSizeBytes: doc.file_size_bytes,
+    fileSizeFormatted: formatBytes(doc.file_size_bytes),
+    pages: doc.pages,
+    documentStatus: doc.status,
+    uploadedAt: doc.created_at,
+    storagePath: doc.storage_path,
+    uploadedBy: doc.uploaded_by,
+    extractionStatus: content ? content.extraction_status : 'not_extracted',
+    extractionMethod: content?.extraction_method ?? null,
+    characterCount: content?.character_count ?? 0,
+    errorMessage: content?.error_message ?? null,
+    leaseExpiresAt: content?.lease_expires_at ?? null,
+    processedAt: content?.processed_at ?? null,
+    updatedAt: content?.updated_at ?? doc.updated_at,
+  }
 }
 
 const DEFAULT_LIST_PAGE_SIZE = 20
@@ -284,6 +402,312 @@ export function validateUploadFile(file: File): UploadFileValidationResult {
 }
 
 class DocumentService implements IDocumentService {
+  /**
+   * Lists organization-scoped documents paired with extraction telemetry (without `extracted_text`).
+   * Never falls back to sample data when Supabase is configured.
+   */
+  async listExtractionRecords(
+    orgId: string,
+    options: ExtractionListOptions = {}
+  ): Promise<ServiceResponse<ExtractionListResult>> {
+    const page =
+      typeof options.page === 'number' && Number.isFinite(options.page) && options.page >= 1
+        ? Math.floor(options.page)
+        : 1
+
+    const pageSize =
+      typeof options.pageSize === 'number' &&
+      Number.isFinite(options.pageSize) &&
+      options.pageSize >= 1
+        ? Math.min(MAX_LIST_PAGE_SIZE, Math.floor(options.pageSize))
+        : DEFAULT_LIST_PAGE_SIZE
+
+    const trimmedSearch = options.search?.trim() ?? ''
+    const statusFilter: ExtractionRecordStatus | null =
+      options.extractionStatus &&
+      options.extractionStatus !== 'all' &&
+      VALID_EXTRACTION_STATUSES.has(options.extractionStatus)
+        ? options.extractionStatus
+        : null
+    const methodFilter: ExtractionMethod | null =
+      options.extractionMethod &&
+      options.extractionMethod !== 'all' &&
+      VALID_EXTRACTION_METHODS.has(options.extractionMethod)
+        ? options.extractionMethod
+        : null
+    const sortBy: ExtractionSortField =
+      options.sortBy && VALID_EXTRACTION_SORT_FIELDS.has(options.sortBy)
+        ? options.sortBy
+        : 'created_at'
+    const sortDir: DocumentSortDirection = options.sortDir === 'asc' ? 'asc' : 'desc'
+
+    if (!isSupabaseConfigured || !supabase) {
+      let records: ExtractionRecord[] = SAMPLE_DOCUMENTS.map((doc) => ({
+        documentId: doc.id,
+        organizationId: 'demo-org',
+        documentName: doc.name,
+        fileType: doc.fileType,
+        fileSizeBytes: 1048576,
+        fileSizeFormatted: doc.size,
+        pages: doc.pages,
+        documentStatus: doc.status,
+        uploadedAt: doc.uploadedAt,
+        storagePath: doc.storagePath ?? null,
+        uploadedBy: doc.uploadedBy ?? null,
+        extractionStatus:
+          doc.status === 'processed' || doc.status === 'review_required'
+            ? 'completed'
+            : doc.status === 'failed'
+              ? 'failed'
+              : 'in_progress',
+        extractionMethod: doc.fileType === 'PDF' ? 'pdf_native' : 'gemini_ocr',
+        characterCount: doc.status === 'processed' ? 4200 : 0,
+        errorMessage: doc.status === 'failed' ? 'Sample extraction error' : null,
+        leaseExpiresAt: null,
+        processedAt: doc.status === 'processed' ? new Date().toISOString() : null,
+        updatedAt: new Date().toISOString(),
+      }))
+
+      if (trimmedSearch) {
+        const lower = trimmedSearch.toLowerCase()
+        records = records.filter((r) => r.documentName.toLowerCase().includes(lower))
+      }
+      if (statusFilter) {
+        records = records.filter((r) => r.extractionStatus === statusFilter)
+      }
+      if (methodFilter) {
+        records = records.filter((r) => r.extractionMethod === methodFilter)
+      }
+      const start = (page - 1) * pageSize
+      const sliced = records.slice(start, start + pageSize)
+      return {
+        data: {
+          items: sliced,
+          pagination: buildPaginationMeta(page, pageSize, records.length),
+        },
+        status: sliced.length > 0 ? 'success' : 'empty',
+        isFromDatabase: false,
+        error: null,
+      }
+    }
+
+    const normalizedOrgId = orgId?.trim() ?? ''
+    if (!normalizedOrgId) {
+      return {
+        data: {
+          items: [],
+          pagination: buildPaginationMeta(page, pageSize, 0),
+        },
+        status: 'error',
+        isFromDatabase: false,
+        error: 'Active organization is required to list extraction records.',
+      }
+    }
+
+    // Intersection of "not_extracted" with any extraction method is always empty
+    if (statusFilter === 'not_extracted' && methodFilter) {
+      return {
+        data: {
+          items: [],
+          pagination: buildPaginationMeta(page, pageSize, 0),
+        },
+        status: 'empty',
+        isFromDatabase: true,
+        error: null,
+      }
+    }
+
+    const from = (page - 1) * pageSize
+    const to = from + pageSize - 1
+    const docCols =
+      'id, organization_id, name, file_type, file_size_bytes, pages, status, storage_path, uploaded_by, created_at, updated_at'
+    const contentCols =
+      'document_id, extraction_status, extraction_method, character_count, error_message, lease_expires_at, processed_at, updated_at'
+
+    try {
+      // Fast server-side single-query path when filtering/sorting on supported PostgREST columns
+      const needsClientMerge = statusFilter === 'not_extracted' || sortBy === 'processed_at'
+
+      if (!needsClientMerge) {
+        const useInnerJoin = Boolean(statusFilter || methodFilter)
+        const embedClause = useInnerJoin
+          ? `document_contents!inner(${contentCols})`
+          : `document_contents(${contentCols})`
+
+        let query = supabase
+          .from('documents')
+          .select(`${docCols}, ${embedClause}`, { count: 'exact' })
+          .eq('organization_id', normalizedOrgId)
+
+        if (trimmedSearch) {
+          const escaped = trimmedSearch.replace(/[%_\\]/g, '\\$&')
+          query = query.ilike('name', `%${escaped}%`)
+        }
+        if (statusFilter) {
+          query = query.eq('document_contents.extraction_status', statusFilter)
+        }
+        if (methodFilter) {
+          query = query.eq('document_contents.extraction_method', methodFilter)
+        }
+
+        const { data, count, error } = await query
+          .order(sortBy, { ascending: sortDir === 'asc' })
+          .order('id', { ascending: false })
+          .range(from, to)
+
+        if (error) {
+          return {
+            data: {
+              items: [],
+              pagination: buildPaginationMeta(page, pageSize, 0),
+            },
+            status: 'error',
+            isFromDatabase: false,
+            error: `Failed to load extraction records: ${error.message}`,
+          }
+        }
+
+        type JoinedRow = DocumentTelemetryRow & {
+          document_contents: ContentTelemetryRow | ContentTelemetryRow[] | null
+        }
+
+        const rows = (data ?? []) as unknown as JoinedRow[]
+        const items = rows.map((row) => {
+          const embedded = Array.isArray(row.document_contents)
+            ? row.document_contents[0] ?? null
+            : row.document_contents ?? null
+          return mapToExtractionRecord(row, embedded)
+        })
+
+        const totalCount = typeof count === 'number' ? count : items.length
+        return {
+          data: {
+            items,
+            pagination: buildPaginationMeta(page, pageSize, totalCount),
+          },
+          status: items.length > 0 ? 'success' : 'empty',
+          isFromDatabase: true,
+          error: null,
+        }
+      }
+
+      // Two-query lightweight telemetry merge (no extracted_text, zero N+1) for
+      // `not_extracted` filtering or sorting by `document_contents.processed_at`.
+      let docsQuery = supabase
+        .from('documents')
+        .select(docCols)
+        .eq('organization_id', normalizedOrgId)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(1000)
+
+      if (trimmedSearch) {
+        const escaped = trimmedSearch.replace(/[%_\\]/g, '\\$&')
+        docsQuery = docsQuery.ilike('name', `%${escaped}%`)
+      }
+
+      const [docsRes, contentsRes] = await Promise.all([
+        docsQuery,
+        supabase
+          .from('document_contents')
+          .select(contentCols)
+          .eq('organization_id', normalizedOrgId)
+          .limit(1000),
+      ])
+
+      if (docsRes.error) {
+        return {
+          data: {
+            items: [],
+            pagination: buildPaginationMeta(page, pageSize, 0),
+          },
+          status: 'error',
+          isFromDatabase: false,
+          error: `Failed to load documents: ${docsRes.error.message}`,
+        }
+      }
+
+      if (contentsRes.error) {
+        return {
+          data: {
+            items: [],
+            pagination: buildPaginationMeta(page, pageSize, 0),
+          },
+          status: 'error',
+          isFromDatabase: false,
+          error: `Failed to load extraction telemetry: ${contentsRes.error.message}`,
+        }
+      }
+
+      const contentByDocId = new Map<string, ContentTelemetryRow>()
+      for (const c of (contentsRes.data ?? []) as ContentTelemetryRow[]) {
+        contentByDocId.set(c.document_id, c)
+      }
+
+      let merged = ((docsRes.data ?? []) as DocumentTelemetryRow[]).map((doc) =>
+        mapToExtractionRecord(doc, contentByDocId.get(doc.id) ?? null)
+      )
+
+      if (statusFilter) {
+        merged = merged.filter((r) => r.extractionStatus === statusFilter)
+      }
+      if (methodFilter) {
+        merged = merged.filter((r) => r.extractionMethod === methodFilter)
+      }
+
+      merged.sort((a, b) => {
+        let cmp = 0
+        if (sortBy === 'processed_at') {
+          const aTime = a.processedAt ? Date.parse(a.processedAt) : null
+          const bTime = b.processedAt ? Date.parse(b.processedAt) : null
+          if (aTime === null && bTime === null) cmp = 0
+          else if (aTime === null) return 1
+          else if (bTime === null) return -1
+          else cmp = sortDir === 'asc' ? aTime - bTime : bTime - aTime
+        } else if (sortBy === 'name') {
+          cmp =
+            sortDir === 'asc'
+              ? a.documentName.localeCompare(b.documentName)
+              : b.documentName.localeCompare(a.documentName)
+        } else if (sortBy === 'status') {
+          cmp =
+            sortDir === 'asc'
+              ? a.documentStatus.localeCompare(b.documentStatus)
+              : b.documentStatus.localeCompare(a.documentStatus)
+        } else {
+          const aTime = Date.parse(a.uploadedAt)
+          const bTime = Date.parse(b.uploadedAt)
+          cmp = sortDir === 'asc' ? aTime - bTime : bTime - aTime
+        }
+        return cmp !== 0 ? cmp : b.documentId.localeCompare(a.documentId)
+      })
+
+      const totalCount = merged.length
+      const pageItems = merged.slice(from, to + 1)
+
+      return {
+        data: {
+          items: pageItems,
+          pagination: buildPaginationMeta(page, pageSize, totalCount),
+        },
+        status: pageItems.length > 0 ? 'success' : 'empty',
+        isFromDatabase: true,
+        error: null,
+      }
+    } catch (err) {
+      return {
+        data: {
+          items: [],
+          pagination: buildPaginationMeta(page, pageSize, 0),
+        },
+        status: 'error',
+        isFromDatabase: false,
+        error:
+          err instanceof Error ? err.message : 'Unexpected error while listing extraction records.',
+      }
+    }
+  }
+
   /**
    * Lists organization-scoped documents with server-side filtering, sorting, and pagination.
    * Never falls back to SAMPLE_DOCUMENTS when Supabase is configured.
