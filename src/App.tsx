@@ -11,6 +11,7 @@ import { DocumentsPage } from './components/documents/DocumentsPage'
 import { AiAssistantPage } from './components/ai-assistant/AiAssistantPage'
 import { CollectionsPage } from './components/collections/CollectionsPage'
 import { ExtractionStudioPage } from './components/extraction/ExtractionStudioPage'
+import { ComparisonsPage } from './components/comparisons/ComparisonsPage'
 import { FeaturePlaceholder } from './components/placeholder/FeaturePlaceholder'
 import { DocumentDetailModal } from './components/overview/DocumentDetailModal'
 import { metricsService, type CatalogStorageSummary } from './services/metricsService'
@@ -229,6 +230,14 @@ function AppShell() {
               orgId={currentOrganization?.id}
               refreshTrigger={overviewRefreshKey}
               onWorkspaceDataChanged={() => setOverviewRefreshKey((k) => k + 1)}
+            />
+          ) : currentTab === 'comparisons' ? (
+            <ComparisonsPage
+              key={currentOrganization?.id ?? 'no-org'}
+              orgId={currentOrganization?.id}
+              refreshTrigger={overviewRefreshKey}
+              onWorkspaceDataChanged={() => setOverviewRefreshKey((k) => k + 1)}
+              onNavigateTab={setCurrentTab}
             />
           ) : (
             <FeaturePlaceholder

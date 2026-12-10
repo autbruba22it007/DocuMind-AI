@@ -53,7 +53,7 @@ const NAV_ITEMS: NavItemConfig[] = [
   { id: 'collections', label: 'Collections', icon: FolderTree, group: 'core' },
 
   { id: 'extraction-studio', label: 'Extraction Studio', icon: ScanText, group: 'ai-ops' },
-  { id: 'comparisons', label: 'Comparisons', icon: GitCompare, comingSoon: true, group: 'ai-ops' },
+  { id: 'comparisons', label: 'Comparisons', icon: GitCompare, group: 'ai-ops' },
   { id: 'workflows', label: 'Workflows', icon: GitBranch, comingSoon: true, group: 'ai-ops' },
   { id: 'review-queue', label: 'Review Queue', icon: ClipboardCheck, comingSoon: true, group: 'ai-ops' },
   { id: 'analytics', label: 'Analytics', icon: BarChart3, comingSoon: true, group: 'ai-ops' },
